@@ -1,0 +1,8 @@
+{
+  "name": "kwar-server",
+  "version": "1.0.0",
+  "description": "KP WAR 専用サーバー（依存ライブラリなし）",
+  "main": "kwar-server.js",
+  "scripts": { "start": "node kwar-server.js" },
+  "engines": { "node": ">=18" }
+}
