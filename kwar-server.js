@@ -8,10 +8,12 @@
        GAS_URL    … GAS のウェブアプリの URL（銃ゲーのサーバーと同じもの）
        KW_SECRET  … GAS の FX38_SECRET と同じ合言葉
        ALLOW_LOCAL … 'true' にすると、自分のパソコン（localhost）からのテストも通す
+   ★ver.2 の追加：基地フィールド・養成所・合体（kwar-field.js）／出陣の移動時間／名前が「プレイヤー」のままの人の自動修復
    ===================================================================== */
 const http = require('http');
 const crypto = require('crypto');
 const { createGame } = require('./kwar-logic');
+const { createField } = require('./kwar-field');
 
 const PORT = process.env.PORT || 3100;
 const GAS_URL = process.env.GAS_URL || '';
@@ -39,7 +41,7 @@ async function gas(obj) {
   finally { clearTimeout(tm); }
 }
 
-const game = createGame({
+const hooks = {
   push: (key, ev) => { const set = streams.get(key); if (!set) return; const line = 'event: kw\ndata: ' + JSON.stringify(ev) + '\n\n'; set.forEach((res) => { try { res.write(line); } catch (e) {} }); },
   kp: async (key, delta) => {   // KP の増減は、かならず GAS（本物の KP）を通す。足りない時は GAS が断る
     for (let n = 0; n < (delta > 0 ? 3 : 1); n++) {
@@ -51,14 +53,16 @@ const game = createGame({
     }
     return { ok: false, msg: 'KPの通信に失敗しました。もう一度ためしてください' };
   }
-});
+};
+const game = createGame(hooks);
+const fld = createField(game, hooks);   // ★基地フィールド・養成所・出陣
 
 async function identity(key) {   // 登録されているか・BANされていないか・名前・いまの KP を GAS に聞く
   const c = idCache.get(key);
   if (c && Date.now() - c.at < 20000) return c.info;
   const j = await gas({ action: 'kwsKp', id: key, delta: 0 });
   if (!j || j.status !== 'success') return { error: (j && j.msg) || 'GAS につながりません' };
-  const info = { name: String(j.name || ''), point: Number(j.point) || 0, banned: !!j.banned };
+  const info = { name: String(j.name || '').split(' Before:')[0].trim(), point: Number(j.point) || 0, banned: !!j.banned };   // 名前変更から3日間の「新名 Before:旧名」は、新名だけにする
   idCache.set(key, { info: info, at: Date.now() });
   return info;
 }
@@ -86,10 +90,23 @@ async function flush() {
 async function boot() {   // 起動：GAS から、いままでのデータを読み込む（読めるまで、5秒ごとにやりなおす）
   for (;;) {
     const j = await gas({ action: 'kwsLoad' });
-    if (j && j.status === 'success') { game.load(j); ready = true; console.log('[起動] 読み込み完了：プレイヤー ' + (j.players || []).length + ' ／ 同盟 ' + (j.allies || []).length); return; }
+    if (j && j.status === 'success') {
+      game.load(j); fld.restore(j.players); const n = fld.init(); ready = true;
+      console.log('[起動] 読み込み完了：プレイヤー ' + (j.players || []).length + ' ／ 同盟 ' + (j.allies || []).length + ' ／ 基地フィールド ' + n);
+      nameLoop();   // 名前が「プレイヤー」のままの人を、うらで直す
+      return;
+    }
     console.error('[起動] GAS から読めません。5秒後にやりなおします（' + ((j && j.msg) || '通信エラー') + '）');
     await new Promise((r) => setTimeout(r, 5000));
   }
+}
+let naming = false;
+async function nameLoop() {   // 名前を GAS に聞いて直す（1人ずつ、0.4秒おき。直ったら、そのまま保存される）
+  if (naming || !ready) return;
+  naming = true;
+  try { const n = await fld.fillNames(identity, 400); if (n) console.log('[名前] ' + n + ' 人の名前を直しました'); }
+  catch (e) { console.error('[名前]', e && e.message); }
+  finally { naming = false; }
 }
 
 function cors(req, res) {
@@ -103,6 +120,16 @@ function rateOk(key) {
   buckets.set(key, b);
   if (b.t < 1) return false; b.t -= 1; return true;
 }
+const BLOCKED = { kwRaid: 1, kwUpgrade: 1 };   // 前の「その場で攻撃」「ゴールドで強化」は、使えなくした（出陣・基地フィールドに変わったため）
+
+async function route(key, action, p) {   // 基地フィールド・出陣は kwar-field.js、そのほかは今まで通り logic
+  if (BLOCKED[action]) return { status: 'error', msg: 'この操作は使えなくなりました（攻撃はマップから「出陣」、強化は「基地」のフィールドで行います）' };
+  if (/^kw(Field|March)/.test(action)) return fld.handle(key, action, p);
+  fld.before(key);   // 養成所の生産・部隊のレベルを、いまの状態に合わせてから処理する
+  const r = await game.handle(key, action, p);
+  if (action === 'kwLoad' && r && r.status === 'success') { const P = game._s.players.get(key); if (P) r.field = fld.view(P); }
+  return r;
+}
 
 const server = http.createServer((req, res) => {
   cors(req, res);
@@ -110,7 +137,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   if (url.pathname === '/health') return json(res, 200, { ok: true, ready: ready });
 
-  if (url.pathname === '/events' && req.method === 'GET') {   // サーバーからのお知らせ（攻撃された・支援が届いた など）
+  if (url.pathname === '/events' && req.method === 'GET') {   // サーバーからのお知らせ（攻撃された・支援が届いた・出陣が着いた など）
     if (!originOk(req.headers.origin) && req.headers.origin) return json(res, 403, { status: 'error' });
     const s = sessions.get(url.searchParams.get('sk') || '');
     if (!s || Date.now() - s.at > SESSION_MS) return json(res, 401, { status: 'error', msg: 'session' });
@@ -140,17 +167,18 @@ const server = http.createServer((req, res) => {
           if (info.error) return json(res, 200, { status: 'error', msg: info.error });
           if (!info.name) return json(res, 200, { status: 'error', msg: '登録されていないアカウントです（先にトップ画面で登録してください）' });
           if (info.banned) return json(res, 200, { status: 'error', msg: 'このアカウントは利用できません' });
-          game.login(id, info.name, info.point);
+          const P = game.login(id, info.name, info.point);
+          fld.ensure(P);
           const sk = crypto.randomBytes(18).toString('base64url');
           sessions.set(sk, { key: id, at: Date.now() });
           if (sessions.size > 5000) { const old = [...sessions.entries()].filter((e) => Date.now() - e[1].at > SESSION_MS); old.forEach((e) => sessions.delete(e[0])); }
-          const r = await game.handle(id, 'kwLoad', {}); r.sk = sk;
+          const r = await route(id, 'kwLoad', {}); r.sk = sk;
           return json(res, 200, r);
         }
         const s = sessions.get(String(p.sk || ''));
         if (!s || Date.now() - s.at > SESSION_MS) return json(res, 200, { status: 'error', msg: 'session' });
         if (!rateOk(s.key)) return json(res, 200, { status: 'error', msg: '操作が速すぎます。少しゆっくりどうぞ' });
-        const r = await game.handle(s.key, p.action, p);
+        const r = await route(s.key, p.action, p);
         return json(res, 200, r);
       } catch (e) { console.error('[api]', p.action, e && e.message); return json(res, 200, { status: 'error', msg: 'サーバーでエラーが出ました' }); }
     });
@@ -160,6 +188,8 @@ const server = http.createServer((req, res) => {
 });
 
 setInterval(flush, FLUSH_MS);
+setInterval(() => { if (ready) fld.tick(); }, 500);                // ★出陣が着いたか、0.5秒ごとに見る
+setInterval(nameLoop, 10 * 60000);                                 // 新しく名前が抜けた人がいても、10分ごとに直す
 setInterval(() => { const n = Date.now(); buckets.forEach((b, k) => { if (n - b.at > 60000) buckets.delete(k); }); idCache.forEach((c, k) => { if (n - c.at > 60000) idCache.delete(k); }); }, 60000);
 async function shutdown() { console.log('[終了] 保存しています…'); try { await Promise.race([flush(), new Promise((r) => setTimeout(r, 8000))]); } finally { process.exit(0); } }
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
@@ -167,4 +197,4 @@ process.on('uncaughtException', (e) => console.error('[想定外のエラー]', 
 process.on('unhandledRejection', (e) => console.error('[想定外のエラー]', e && e.message ? e.message : e));
 
 if (require.main === module) { server.listen(PORT, () => console.log('KP WAR サーバー 起動：ポート ' + PORT)); boot(); }
-module.exports = { server: server, boot: boot, flush: flush, game: game };
+module.exports = { server: server, boot: boot, flush: flush, game: game, fld: fld };
